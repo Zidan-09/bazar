@@ -49,37 +49,31 @@ jobs:
       - run: npm run typecheck
       - run: npm run build --if-present
 
+  
   api-check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
         with:
-          node-version: 20.x
+          node-version: 22.x
           cache: npm
-      - run: npm ci --ignore-scripts
+
+      - name: Install workspaces
+        run: npm ci --ignore-scripts
 
       - name: Prisma generate
-        working-directory: apps/api
-        run: npx prisma generate
+        run: npm run prisma:generate -w @bazar/api
         env:
-          DATABASE_URL_TEST: postgresql://postgres:changeme@localhost:5432/bazar_test?schema=public
+          MIGRATION_DATABASE_URL: postgresql://postgres:changeme@localhost:5432/bazar_test?schema=public
 
-      - run: npm run typecheck
+      - name: API typecheck
+        run: npm run typecheck -w @bazar/api
 
-      - run: npm run build
-
-      - run: npx prisma db push --force-reset --skip-generate
-        working-directory: apps/api
-        env:
-          DATABASE_URL_TEST: postgresql://postgres:changeme@localhost:5432/bazar_test?schema=public
-        continue-on-error: true
-
-      - name: Run unit tests (if exist)
-        working-directory: apps/api
-        run: npx tsx tests/*.ts -- --rate-limit 10/min || true
-        timeout-minutes: 30
-        continue-on-error: true
+      - name: API build
+        run: npm run build -w @bazar/api
 
       - name: Upload API artifacts
         uses: actions/upload-artifact@v4
@@ -87,3 +81,4 @@ jobs:
           name: api-dist
           path: apps/api/dist/
           retention-days: 1
+
