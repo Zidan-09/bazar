@@ -1,0 +1,24 @@
+[Unit]
+Description=Bazar API (Servidor backend)
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=bazar
+Group=bazar
+WorkingDirectory=/opt/bazar
+EnvironmentFile=/opt/bazar/.env
+ExecStart=/usr/bin/node apps/api/dist/index.js
+Restart=always
+RestartSec=10
+
+# Segurança (limitações)
+NoNewPrivileges=true
+PrivateTmp=true
+
+# Logs (via journal)
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

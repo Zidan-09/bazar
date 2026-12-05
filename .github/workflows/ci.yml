@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+    branches: [develop, main]
+  workflow_dispatch:
+
+env:
+  NODE_ENV: test
+
+jobs:
+  web-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+
+      - name: Install workspaces
+        run: npm ci --ignore-scripts
+
+      - name: Build web
+        run: npm run build -w @bazar/web
+        env:
+          VITE_API_URL: http://localhost:3999/api/v1
+
+      - name: Upload web
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist/
+          retention-days: 1
+
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+
+      - name: Install workspaces
+        run: npm ci --ignore-scripts
+
+      - name: Prisma generate
+        working-directory: apps/api
+        run: npx prisma generate --schema=prisma/schema.prisma
+        env:
+          MIGRATION_DATABASE_URL: postgresql://postgres:changeme@localhost:5432/bazar_test?schema=public
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build --if-present
+
+  api-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+
+      - name: Install workspaces
+        run: npm ci --ignore-scripts
+
+      - name: Prisma generate
+        working-directory: apps/api
+        run: |
+          npx prisma generate --schema=prisma/schema.prisma
+
+          echo "Verificando Prisma Client..."
+          test -f src/generated/prisma/client.ts
+
+          find src/generated/prisma -maxdepth 2 -type f | head -30
+        env:
+          MIGRATION_DATABASE_URL: postgresql://postgres:changeme@localhost:5432/bazar_test?schema=public
+
+      - name: API typecheck
+        run: npm run typecheck -w @bazar/api
+
+      - name: API build
+        run: npm run build -w @bazar/api
+
+      - name: Upload API artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-dist
+          path: apps/api/dist/
+          retention-days: 1
