@@ -19,14 +19,14 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20.x
+          node-version: 22.x
           cache: npm
 
       - name: Install workspaces
         run: npm ci --ignore-scripts
 
       - name: Build web
-        run: npm run build --if-present
+        run: npm run build -w @bazar/web
         env:
           VITE_API_URL: http://localhost:3999/api/v1
 
@@ -41,15 +41,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20.x
-          cache: npm
-      - run: npm ci --ignore-scripts
-      - run: npm run typecheck
-      - run: npm run build --if-present
 
-  
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+
+      - name: Install workspaces
+        run: npm ci --ignore-scripts
+
+      - name: Prisma generate
+        working-directory: apps/api
+        run: npx prisma generate --schema=prisma/schema.prisma
+        env:
+          MIGRATION_DATABASE_URL: postgresql://postgres:changeme@localhost:5432/bazar_test?schema=public
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build --if-present
+
   api-check:
     runs-on: ubuntu-latest
     steps:
@@ -65,7 +78,14 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: Prisma generate
-        run: npm run prisma:generate -w @bazar/api
+        working-directory: apps/api
+        run: |
+          npx prisma generate --schema=prisma/schema.prisma
+
+          echo "Verificando Prisma Client..."
+          test -f src/generated/prisma/client.ts
+
+          find src/generated/prisma -maxdepth 2 -type f | head -30
         env:
           MIGRATION_DATABASE_URL: postgresql://postgres:changeme@localhost:5432/bazar_test?schema=public
 
@@ -81,4 +101,3 @@ jobs:
           name: api-dist
           path: apps/api/dist/
           retention-days: 1
-
