@@ -1,102 +1,329 @@
-name: Deploy (Backend + Frontend)
+
+name: Deploy (Production)
 
 on:
-  push:
-    branches: [main, develop]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
   workflow_dispatch:
 
-env:
-  IP_VM: ${{ secrets.IP_VM }}
-  SSH_USER: ${{ secrets.SSH_USER }}
-  SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-  BACKEND_DIR: /opt/bazar/apps/api
-  FRONTEND_DIST_PATH: /opt/bazar/apps/web/dist
-  BACKEND_PORT: 5000
-  BACKEND_SERVICE: bazar-api.service
-  GIT_PATH: /opt/bazar
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
 
 jobs:
   deploy:
-    name: Deploy para o servidor da VM
+    name: Deploy para produção
     runs-on: ubuntu-latest
-    needs: [ci]
+    timeout-minutes: 30
+
+    if: |
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main') ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/main')
+
+    env:
+      IP_VM: ${{ secrets.IP_VM }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
     steps:
-      - name: Checkout (local)
-        uses: actions/checkout@v4
-
-      - name: Setup SSH key padrão
+      # ==========================================
+      # 1. CONECTAR AO WIREGUARD
+      # ==========================================
+      - name: Instalar WireGuard
         run: |
+          sudo apt-get update
+          sudo apt-get install -y wireguard-tools
+
+      - name: Conectar à VPN WireGuard
+        env:
+          WIREGUARD_CONFIG: ${{ secrets.WIREGUARD_CONFIG }}
+        run: |
+          set -euo pipefail
+
+          sudo mkdir -p /etc/wireguard
+
+          printf '%s\n' "$WIREGUARD_CONFIG" \
+            | sudo tee /etc/wireguard/wg0.conf > /dev/null
+
+          sudo chmod 600 /etc/wireguard/wg0.conf
+
+          sudo wg-quick up wg0
+
+          echo "WireGuard conectado."
+
+          sudo wg show wg0
+
+      # ==========================================
+      # 2. VALIDAR ACESSO À VM
+      # ==========================================
+      - name: Testar acesso à VM pela VPN
+        run: |
+          set -euo pipefail
+
+          echo "Testando conectividade com $IP_VM..."
+
+          for i in $(seq 1 10); do
+            if timeout 5 bash -c \
+              'echo > /dev/tcp/'"$IP_VM"'/22' 2>/dev/null; then
+              echo "SSH da VM acessível pela VPN."
+              exit 0
+            fi
+
+            sleep 3
+          done
+
+          echo "Não foi possível acessar a porta SSH da VM."
+
+          sudo wg show wg0
+          exit 1
+
+      # ==========================================
+      # 3. CONFIGURAR SSH
+      # ==========================================
+      - name: Configurar SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+
           mkdir -p ~/.ssh
-          echo "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
-          chmod 600 ~/.ssh/id_rsa
-          eval "$(ssh-agent -s)" && ssh-add ~/.ssh/id_rsa
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
           ssh-keyscan -H "$IP_VM" >> ~/.ssh/known_hosts
 
-      - name: Config imagens de ambiente Git no backend (setup)
+          echo "SSH configurado."
+
+      # ==========================================
+      # 4. ATUALIZAR CÓDIGO NA VM
+      # ==========================================
+      - name: Atualizar código na VM
         run: |
-          ssh "$SSH_USER@$IP_VM" "
-            set -eu;
-            # É preciso garantir que Node.js e npm permanecem instalados no servidor.
-            # Adicionar à checklist de validação (Tarefa 1.1).
-            echo 'Backup da VM (opcional) antes do deploy:' >> ~/deploy-log.txt;
-            echo 'Commit SHA: ${{ github.sha }}' >> ~/deploy-log.txt;
-            echo 'Branch: ${{ github.ref_name }}' >> ~/deploy-log.txt;
-          "
+          set -euo pipefail
 
-      - name: Deploy: pull e atualizar
+          ssh -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            "$SSH_USER@$IP_VM" \
+            "DEPLOY_SHA='$DEPLOY_SHA' bash -se" <<'REMOTE'
+
+              set -euo pipefail
+
+              cd /opt/bazar
+
+              git fetch origin main
+
+              git checkout -B main "$DEPLOY_SHA"
+              git reset --hard "$DEPLOY_SHA"
+
+              echo "Código preparado para deploy:"
+              git log -1 --oneline
+
+          REMOTE
+
+      # ==========================================
+      # 5. VALIDAR DOCKER COMPOSE
+      # ==========================================
+      - name: Validar configuração Docker
         run: |
-          ssh "$SSH_USER@$IP_VM" "
-            set -eu;
-            cd ${{ env.GIT_PATH }};
-            git fetch
-            git checkout ${{ github.ref_name }};
-            git pull;
-          " 2>&1 | tee ${{ runner.temp }}/pull-output.txt
+          ssh -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            "$SSH_USER@$IP_VM" 'bash -se' <<'REMOTE'
 
-      - name: Deploy: instalar e construir frontend
+              set -euo pipefail
+
+              cd /opt/bazar
+
+              sudo docker compose config --quiet
+
+              echo "Configuração Docker válida."
+
+          REMOTE
+
+      # ==========================================
+      # 6. CONSTRUIR IMAGENS
+      # ==========================================
+      - name: Construir imagens
         run: |
-          ssh "$SSH_USER@$IP_VM" "
-            set -eu;
-            cd ${{ env.GIT_PATH }};
-            npm ci --omit=dev;
-            npm run build -w apps/web;
-          "
+          ssh -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            "$SSH_USER@$IP_VM" 'bash -se' <<'REMOTE'
 
-      - name: Deploy: instalar e adaptar backend + prisma
+              set -euo pipefail
+
+              cd /opt/bazar
+
+              sudo docker compose build api web migrate
+
+              echo "Imagens construídas."
+
+          REMOTE
+
+      # ==========================================
+      # 7. BACKUP DO BANCO
+      # ==========================================
+      - name: Backup do banco de dados
         run: |
-          ssh "$SSH_USER@$IP_VM" "
-            set -eu;
-            cd ${{ env.BACKEND_DIR }};
-            # Instalar dependências de produção
-            npm ci;
-            # Executar migrações de banco
-            npx prisma migrate deploy;
-            # Construir API
-            npm run build;
-          "
+          ssh -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            "$SSH_USER@$IP_VM" 'bash -se' <<'REMOTE'
 
-      - name: Deploy: copiar dist para local de produção e reiniciar backend
+              set -euo pipefail
+
+              cd /opt/bazar
+
+              mkdir -p backups
+
+              BACKUP_FILE="backups/bazar-$(date +%Y%m%d-%H%M%S).sql"
+
+              sudo docker compose exec -T db sh -lc \
+                'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' \
+                > "$BACKUP_FILE"
+
+              test -s "$BACKUP_FILE"
+
+              echo "Backup criado: $BACKUP_FILE"
+
+          REMOTE
+
+      # ==========================================
+      # 8. EXECUTAR MIGRAÇÕES
+      # ==========================================
+      - name: Executar migrações
         run: |
-          ssh "$SSH_USER@$IP_VM" "
-            set -eu;
-            sudo tar -czf /opt/bazar/apps/web/dist-backup-\$(date +%F).tar.gz /opt/bazar/apps/web/dist 2>/dev/null || true;
+          ssh -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            "$SSH_USER@$IP_VM" 'bash -se' <<'REMOTE'
 
-            sudo cp -r ${{ env.FRONTEND_DIST_PATH }} /tmp/web-new-dist;
+              set -euo pipefail
 
-            # Neste exemplo, o Nginx serve o frontend no mesmo diretório (compactado) - ajuste conforme sua configuração
-            # Se o dist deve ser sobrescrito, executar:
-            # sudo rm -rf /opt/var/www/bazar-trac; sudo mv /tmp/web-new-dist /opt/var/www/bazar-trac;
+              cd /opt/bazar
 
-            sudo systemctl restart ${{ env.BACKEND_SERVICE }};
+              sudo docker compose run --rm migrate
 
-            sleep 5;
+              echo "Migrações executadas."
 
-            sudo curl -fsS http://localhost:5000/api/health || echo 'Backend não respondendo (health check falhou)';
-          "
+          REMOTE
 
-      - name: Validar subdomínio (ação final)
-        if: github.ref == 'refs/heads/main'
+      # ==========================================
+      # 9. ATUALIZAR CONTAINERS
+      # ==========================================
+      - name: Atualizar containers
         run: |
-          curl -fsS https://bazar.luzdaesperanca.org/health 2>&1 || echo 'Aguardando subdomínio configurar/SSL pronto';
-          # Placeholder para validação final (quando o DNS apontar para a VM com SSL)
+          ssh -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            "$SSH_USER@$IP_VM" 'bash -se' <<'REMOTE'
+
+              set -euo pipefail
+
+              cd /opt/bazar
+
+              sudo docker compose up -d --remove-orphans api web
+
+              echo "Containers atualizados."
+
+          REMOTE
+
+      # ==========================================
+      # 10. VALIDAR SAÚDE DA APLICAÇÃO
+      # ==========================================
+      - name: Verificar saúde da aplicação
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            "$SSH_USER@$IP_VM" 'bash -se' <<'REMOTE'
+
+              set -euo pipefail
+
+              cd /opt/bazar
+
+              echo "Aguardando API ficar saudável..."
+
+              CONTAINER_ID=$(sudo docker compose ps -q api)
+
+              if [ -z "$CONTAINER_ID" ]; then
+                echo "Container da API não encontrado."
+                sudo docker compose logs --tail=100 api
+                exit 1
+              fi
+
+              API_HEALTHY=false
+
+              for i in $(seq 1 30); do
+                STATUS=$(sudo docker inspect \
+                  --format '{{.State.Health.Status}}' \
+                  "$CONTAINER_ID")
+
+                echo "API: $STATUS"
+
+                if [ "$STATUS" = "healthy" ]; then
+                  API_HEALTHY=true
+                  break
+                fi
+
+                if [ "$STATUS" = "unhealthy" ]; then
+                  break
+                fi
+
+                sleep 3
+              done
+
+              if [ "$API_HEALTHY" != "true" ]; then
+                echo "API não ficou saudável."
+
+                sudo docker compose logs --tail=100 api
+
+                exit 1
+              fi
+
+              echo "API saudável."
+
+              echo "Verificando frontend..."
+
+              curl -fsS http://127.0.0.1:8080/ > /dev/null
+
+              echo "Frontend respondendo corretamente."
+
+              sudo docker compose ps
+
+          REMOTE
+
+      # ==========================================
+      # 11. VALIDAR DOMÍNIO PÚBLICO
+      # ==========================================
+      - name: Validar domínio público
+        run: |
+          set -euo pipefail
+
+          curl --fail --silent --show-error \
+            --retry 5 \
+            --retry-delay 5 \
+            --retry-connrefused \
+            https://bazar.luzdaesperanca.org/ \
+            > /dev/null
+
+          echo "Domínio público respondendo corretamente."
+
+      # ==========================================
+      # 12. LIMPAR VPN E CHAVES
+      # ==========================================
+      - name: Limpar credenciais e desconectar VPN
+        if: always()
+        run: |
+          sudo wg-quick down wg0 2>/dev/null || true
+
+          rm -f ~/.ssh/deploy_key
+
+          sudo rm -f /etc/wireguard/wg0.conf
+
+          echo "Credenciais temporárias removidas."
