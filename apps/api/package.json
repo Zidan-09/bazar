@@ -33,8 +33,8 @@
     "@fastify/helmet": "^13.1.1",
     "@fastify/multipart": "^10.1.2",
     "@fastify/rate-limit": "^11.2.0",
-    "@prisma/adapter-pg": "7.10.0",
-    "@prisma/client": "7.10.0",
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/client": "^7.10.1",
     "argon2": "^0.45.1",
     "dotenv": "^18.0.5",
     "exceljs": "^4.4.0",
@@ -49,7 +49,7 @@
   "devDependencies": {
     "@types/node": "^22.18.0",
     "@types/pdfkit": "^0.17.6",
-    "prisma": "7.10.0",
+    "prisma": "^7.10.1",
     "tsx": "^4.23.15",
     "typescript": "~5.9.2"
   }

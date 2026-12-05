@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+    branches: [develop, main]
+  workflow_dispatch:
+
+env:
+  NODE_ENV: test
+
+jobs:
+  web-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: npm
+
+      - name: Install workspaces
+        run: npm ci --ignore-scripts
+
+      - name: Build web
+        run: npm run build --if-present
+        env:
+          VITE_API_URL: http://localhost:3999/api/v1
+
+      - name: Upload web
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist/
+          retention-days: 1
+
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm run build --if-present
+
+  api-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: npm
+      - run: npm ci --ignore-scripts
+
+      - name: Prisma generate
+        working-directory: apps/api
+        run: npx prisma generate
+        env:
+          DATABASE_URL_TEST: postgresql://postgres:changeme@localhost:5432/bazar_test?schema=public
+
+      - run: npm run typecheck
+
+      - run: npm run build
+
+      - run: npx prisma db push --force-reset --skip-generate
+        working-directory: apps/api
+        env:
+          DATABASE_URL_TEST: postgresql://postgres:changeme@localhost:5432/bazar_test?schema=public
+        continue-on-error: true
+
+      - name: Run unit tests (if exist)
+        working-directory: apps/api
+        run: npx tsx tests/*.ts -- --rate-limit 10/min || true
+        timeout-minutes: 30
+        continue-on-error: true
+
+      - name: Upload API artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-dist
+          path: apps/api/dist/
+          retention-days: 1

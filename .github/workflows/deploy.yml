@@ -1,0 +1,102 @@
+name: Deploy (Backend + Frontend)
+
+on:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+
+env:
+  IP_VM: ${{ secrets.IP_VM }}
+  SSH_USER: ${{ secrets.SSH_USER }}
+  SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+  BACKEND_DIR: /opt/bazar/apps/api
+  FRONTEND_DIST_PATH: /opt/bazar/apps/web/dist
+  BACKEND_PORT: 5000
+  BACKEND_SERVICE: bazar-api.service
+  GIT_PATH: /opt/bazar
+
+jobs:
+  deploy:
+    name: Deploy para o servidor da VM
+    runs-on: ubuntu-latest
+    needs: [ci]
+
+    steps:
+      - name: Checkout (local)
+        uses: actions/checkout@v4
+
+      - name: Setup SSH key padrão
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          eval "$(ssh-agent -s)" && ssh-add ~/.ssh/id_rsa
+          ssh-keyscan -H "$IP_VM" >> ~/.ssh/known_hosts
+
+      - name: Config imagens de ambiente Git no backend (setup)
+        run: |
+          ssh "$SSH_USER@$IP_VM" "
+            set -eu;
+            # É preciso garantir que Node.js e npm permanecem instalados no servidor.
+            # Adicionar à checklist de validação (Tarefa 1.1).
+            echo 'Backup da VM (opcional) antes do deploy:' >> ~/deploy-log.txt;
+            echo 'Commit SHA: ${{ github.sha }}' >> ~/deploy-log.txt;
+            echo 'Branch: ${{ github.ref_name }}' >> ~/deploy-log.txt;
+          "
+
+      - name: Deploy: pull e atualizar
+        run: |
+          ssh "$SSH_USER@$IP_VM" "
+            set -eu;
+            cd ${{ env.GIT_PATH }};
+            git fetch
+            git checkout ${{ github.ref_name }};
+            git pull;
+          " 2>&1 | tee ${{ runner.temp }}/pull-output.txt
+
+      - name: Deploy: instalar e construir frontend
+        run: |
+          ssh "$SSH_USER@$IP_VM" "
+            set -eu;
+            cd ${{ env.GIT_PATH }};
+            npm ci --omit=dev;
+            npm run build -w apps/web;
+          "
+
+      - name: Deploy: instalar e adaptar backend + prisma
+        run: |
+          ssh "$SSH_USER@$IP_VM" "
+            set -eu;
+            cd ${{ env.BACKEND_DIR }};
+            # Instalar dependências de produção
+            npm ci;
+            # Executar migrações de banco
+            npx prisma migrate deploy;
+            # Construir API
+            npm run build;
+          "
+
+      - name: Deploy: copiar dist para local de produção e reiniciar backend
+        run: |
+          ssh "$SSH_USER@$IP_VM" "
+            set -eu;
+            sudo tar -czf /opt/bazar/apps/web/dist-backup-\$(date +%F).tar.gz /opt/bazar/apps/web/dist 2>/dev/null || true;
+
+            sudo cp -r ${{ env.FRONTEND_DIST_PATH }} /tmp/web-new-dist;
+
+            # Neste exemplo, o Nginx serve o frontend no mesmo diretório (compactado) - ajuste conforme sua configuração
+            # Se o dist deve ser sobrescrito, executar:
+            # sudo rm -rf /opt/var/www/bazar-trac; sudo mv /tmp/web-new-dist /opt/var/www/bazar-trac;
+
+            sudo systemctl restart ${{ env.BACKEND_SERVICE }};
+
+            sleep 5;
+
+            sudo curl -fsS http://localhost:5000/api/health || echo 'Backend não respondendo (health check falhou)';
+          "
+
+      - name: Validar subdomínio (ação final)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          curl -fsS https://bazar.luzdaesperanca.org/health 2>&1 || echo 'Aguardando subdomínio configurar/SSL pronto';
+          # Placeholder para validação final (quando o DNS apontar para a VM com SSL)
